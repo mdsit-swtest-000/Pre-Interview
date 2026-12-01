@@ -38,6 +38,10 @@ const App = {
     qList:            null,   // 질문 배열 (resolved)
     previewQs:        null,   // 미리보기: 관리 화면이 넘겨 준 질문
 
+    // 코드 문제 부정행위 방지 (2026-12-01): 화면 이탈·전체 화면 나감·복사 시도 등을 기록해 영상과 함께 올린다
+    integrity:        {},     // { 질문번호: 요약 }
+    guard:            null,   // 진행 중인 기록
+
     /* ── Init ───────────────────────────────────── */
     init() {
         this._bindAll();
@@ -213,9 +217,15 @@ const App = {
       <div id="q${n}-timer" class="timer">10:00</div>
     </div>
     <p class="code-title" id="q${n}-title">${this._escHtml(q.title)}</p>
-    <div class="code-block">
-      <pre id="q${n}-code">${this._escHtml(q.code)}</pre>
+    <div class="code-block" id="q${n}-codebox">
+      <canvas id="q${n}-code" class="code-canvas" aria-label="분석할 코드"></canvas>
+      <div id="q${n}-cover" class="code-cover" hidden>
+        <p id="q${n}-cover-msg">코드를 보려면 전체 화면으로 돌아와 주세요.</p>
+        <button type="button" id="q${n}-fs" class="btn btn-primary">전체 화면으로 계속</button>
+      </div>
     </div>
+    <p class="code-notice">이 문제는 전체 화면으로 진행합니다. 다른 창·탭으로 이동하거나 화면을 나가거나 복사를 시도하면 기록됩니다.</p>
+    <div id="q${n}-warn" class="code-warn" hidden></div>
     <div class="code-footer">
       <div class="badge-row">
         <div class="rec-badge"><span class="rec-dot"></span>REC</div>
@@ -226,6 +236,165 @@ const App = {
   </div>
   <video id="vid-q${n}" autoplay muted playsinline webkit-playsinline class="q3-pip"></video>
 </div>`;
+    },
+
+    /* ── 코드 문제: 코드를 글자가 아니라 그림(canvas)으로 그린다 — 선택·복사·끌기가 되지 않게 ── */
+    _drawCode(n) {
+        const q = this.qList && this.qList[n - 1];
+        const cv = document.getElementById(`q${n}-code`);
+        const box = document.getElementById(`q${n}-codebox`);
+        if (!q || !cv || !box) return;
+        const lines = String(q.code || '').replace(/\r/g, '').replace(/\t/g, '    ').split('\n');
+        const fs = Math.max(12, Math.min(15, window.innerWidth * 0.028));
+        const lh = Math.round(fs * 1.75);
+        const font = `${fs}px Consolas, "Courier New", Menlo, monospace`;
+        const ctx = cv.getContext('2d');
+        ctx.font = font;
+        const pad = 2;
+        const textW = Math.ceil(Math.max(0, ...lines.map(l => ctx.measureText(l).width)));
+        const boxW = Math.max(100, box.clientWidth - 32);
+        const w = Math.max(boxW, textW + pad * 2);
+        const h = lines.length * lh + pad * 2;
+        const dpr = window.devicePixelRatio || 1;
+        cv.width = Math.ceil(w * dpr);
+        cv.height = Math.ceil(h * dpr);
+        cv.style.width = w + 'px';
+        cv.style.height = h + 'px';
+        ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+        ctx.clearRect(0, 0, w, h);
+        ctx.font = font;
+        ctx.fillStyle = '#80cbc4';
+        ctx.textBaseline = 'middle';
+        lines.forEach((l, i) => ctx.fillText(l, pad, pad + i * lh + lh / 2));
+    },
+
+    /* ── 코드 문제: 부정행위 방지 기록 ───────────────
+       전체 화면 요구 · 다른 창/탭 이동(이탈) 시간 · 전체 화면 나감 · 복사/잘라내기/붙여넣기/우클릭/끌기 시도 ·
+       캡처·인쇄·개발자 도구 키 · 창 크기 줄임. 이탈 중엔 코드를 가린다. 막을 수 없는 것(휴대폰 촬영)은 영상 분석으로 본다 */
+    _guardStart(n) {
+        this._guardStop();
+        const q = this.qList[n - 1];
+        const t0 = performance.now();
+        const g = this.guard = {
+            n, questionId: q.questionId || '', startedAt: new Date().toISOString(),
+            fullscreen: 'unsupported', awayCount: 0, awayMs: 0, longestAwayMs: 0, fsExits: 0,
+            copyAttempts: 0, pasteAttempts: 0, contextMenus: 0, dragAttempts: 0, captureKeys: 0, printAttempts: 0, devtoolsKeys: 0, resizes: 0,
+            events: [], awayAt: 0, offs: []
+        };
+        const now = () => Math.round((performance.now() - t0) / 100) / 10;
+        const log = (type, extra) => { if (g.events.length < 300) g.events.push(Object.assign({ t: now(), type }, extra || {})); };
+        g.log = log;
+        const screen = document.getElementById(`screen-q${n}`);
+        const cover = document.getElementById(`q${n}-cover`);
+        const coverMsg = document.getElementById(`q${n}-cover-msg`);
+        const warn = document.getElementById(`q${n}-warn`);
+        const fsBtn = document.getElementById(`q${n}-fs`);
+        const fsOk = !!(document.fullscreenEnabled && document.documentElement.requestFullscreen);
+        const isFs = () => !!document.fullscreenElement;
+        const showWarn = (msg) => {
+            if (!warn) return;
+            warn.textContent = msg;
+            warn.hidden = false;
+            clearTimeout(g.warnT);
+            g.warnT = setTimeout(() => { warn.hidden = true; }, 6000);
+        };
+        const cover_ = (on, msg) => {
+            if (!cover) return;
+            cover.hidden = !on;
+            if (msg && coverMsg) coverMsg.textContent = msg;
+            if (fsBtn) fsBtn.hidden = !(fsOk && !isFs());
+            if (screen) screen.classList.toggle('code-hidden', on);
+        };
+        const awayStart = (why) => {
+            if (g.awayAt || !g.armed) return; // 카메라 준비(권한 창) 전에는 세지 않는다
+            g.awayAt = performance.now();
+            g.awayCount++;
+            log('away', { why });
+            cover_(true, '다른 창·탭으로 이동한 것이 기록되었습니다. 이 화면으로 돌아오면 다시 보입니다.');
+        };
+        const awayEnd = () => {
+            if (!g.awayAt || document.hidden || !document.hasFocus()) return;
+            const ms = performance.now() - g.awayAt;
+            g.awayAt = 0;
+            g.awayMs += ms;
+            g.longestAwayMs = Math.max(g.longestAwayMs, ms);
+            log('back', { dur: Math.round(ms / 100) / 10 });
+            if (fsOk && !isFs()) cover_(true, '코드를 보려면 전체 화면으로 돌아와 주세요.');
+            else cover_(false);
+            showWarn(`화면 이탈이 기록되었습니다 (${g.awayCount}회, 이번 ${Math.round(ms / 1000)}초).`);
+        };
+        const on = (target, ev, fn, opt) => { target.addEventListener(ev, fn, opt); g.offs.push(() => target.removeEventListener(ev, fn, opt)); };
+        on(document, 'visibilitychange', () => (document.hidden ? awayStart('tab') : awayEnd()));
+        on(window, 'blur', () => awayStart('window'));
+        on(window, 'focus', () => awayEnd());
+        on(document, 'fullscreenchange', () => {
+            if (isFs()) { log('fullscreen-on'); if (!g.awayAt) cover_(false); return; }
+            g.fsExits++;
+            log('fullscreen-off');
+            cover_(true, '전체 화면을 나가면 코드가 가려집니다. 전체 화면 나감이 기록되었습니다.');
+        });
+        const block = (counter, type) => (e) => { e.preventDefault(); g[counter]++; log(type); showWarn('이 화면에서는 복사·붙여넣기·우클릭을 할 수 없으며 시도가 기록됩니다.'); };
+        on(document, 'copy', block('copyAttempts', 'copy'));
+        on(document, 'cut', block('copyAttempts', 'cut'));
+        on(document, 'paste', block('pasteAttempts', 'paste'));
+        on(document, 'contextmenu', block('contextMenus', 'contextmenu'));
+        on(document, 'dragstart', block('dragAttempts', 'drag'));
+        on(document, 'selectstart', (e) => e.preventDefault());
+        on(document, 'keydown', (e) => {
+            const k = String(e.key || '').toLowerCase();
+            const mod = e.ctrlKey || e.metaKey;
+            if (k === 'printscreen' || (e.metaKey && e.shiftKey && (k === 's' || k === '3' || k === '4' || k === '5'))) { g.captureKeys++; log('capture-key', { key: e.key }); showWarn('화면 캡처 시도가 기록되었습니다.'); }
+            else if (mod && k === 'p') { e.preventDefault(); g.printAttempts++; log('print'); }
+            else if (k === 'f12' || (mod && e.shiftKey && (k === 'i' || k === 'j' || k === 'c')) || (e.metaKey && e.altKey && k === 'i')) { e.preventDefault(); g.devtoolsKeys++; log('devtools-key'); }
+            else if (mod && (k === 'c' || k === 'x' || k === 'a')) { e.preventDefault(); g.copyAttempts++; log('copy-key', { key: k }); }
+            else if (mod && k === 'v') { g.pasteAttempts++; log('paste-key'); }
+        });
+        on(document, 'keyup', (e) => { if (String(e.key || '').toLowerCase() === 'printscreen') { g.captureKeys++; log('capture-key', { key: 'PrintScreen' }); showWarn('화면 캡처 시도가 기록되었습니다.'); } });
+        on(window, 'beforeprint', () => { g.printAttempts++; log('print'); cover_(true, '인쇄는 할 수 없습니다.'); });
+        on(window, 'afterprint', () => cover_(false));
+        let base = { w: window.innerWidth, h: window.innerHeight };
+        let rt = null;
+        on(window, 'resize', () => {
+            clearTimeout(rt);
+            rt = setTimeout(() => {
+                this._drawCode(n);
+                const w = window.innerWidth, h = window.innerHeight;
+                if (!isFs() && (w < base.w * 0.75 || h < base.h * 0.75)) { g.resizes++; log('resize', { w, h }); }
+                base = { w: Math.max(base.w, w), h: Math.max(base.h, h) };
+            }, 300);
+        });
+        if (fsBtn) fsBtn.onclick = () => { document.documentElement.requestFullscreen({ navigationUI: 'hide' }).then(() => cover_(false)).catch(() => {}); };
+        // 전체 화면 (이 함수는 '다음' 버튼 누름 안에서 바로 불린다 — 브라우저가 사용자 동작 안에서만 허락함)
+        if (fsOk) {
+            g.fullscreen = 'asked';
+            document.documentElement.requestFullscreen({ navigationUI: 'hide' })
+                .then(() => { g.fullscreen = 'yes'; })
+                .catch(() => { g.fullscreen = 'denied'; log('fullscreen-denied'); });
+        } else log('fullscreen-unsupported');
+        if (screen) screen.classList.add('guarded');
+    },
+
+    /** 기록 끝 → 요약 (영상과 함께 올림) */
+    _guardStop() {
+        const g = this.guard;
+        if (!g) return null;
+        this.guard = null;
+        if (g.awayAt) { const ms = performance.now() - g.awayAt; g.awayMs += ms; g.longestAwayMs = Math.max(g.longestAwayMs, ms); g.awayAt = 0; }
+        g.offs.forEach(f => f());
+        clearTimeout(g.warnT);
+        const screen = document.getElementById(`screen-q${g.n}`);
+        if (screen) screen.classList.remove('guarded', 'code-hidden');
+        const r = (ms) => Math.round(ms / 100) / 10;
+        const out = {
+            v: 1, question: g.n, questionId: g.questionId, startedAt: g.startedAt, endedAt: new Date().toISOString(),
+            fullscreen: g.fullscreen, awayCount: g.awayCount, awaySec: r(g.awayMs), longestAwaySec: r(g.longestAwayMs), fsExits: g.fsExits,
+            copyAttempts: g.copyAttempts, pasteAttempts: g.pasteAttempts, contextMenus: g.contextMenus, dragAttempts: g.dragAttempts,
+            captureKeys: g.captureKeys, printAttempts: g.printAttempts, devtoolsKeys: g.devtoolsKeys, resizes: g.resizes,
+            userAgent: navigator.userAgent.slice(0, 200), events: g.events
+        };
+        this.integrity[g.n] = out;
+        this._fsReturnUpdate();
+        return out;
     },
 
     _waitScreenHtml(n) {
@@ -430,8 +599,9 @@ const App = {
         const file = `${safe}_Q${qNum}.${ext}`;
 
         const fd = new FormData();
-        fd.append('video',      blob, file);
         fd.append('transcript', transcript || '');
+        if (this.integrity[qNum]) fd.append('integrity', JSON.stringify(this.integrity[qNum]));
+        fd.append('video',      blob, file);
 
         return new Promise((resolve, reject) => {
             const xhr = new XMLHttpRequest();
@@ -589,9 +759,10 @@ const App = {
         document.getElementById('vid-test-pb').src = '';
     },
 
-    onBackMain() {   // 테스트 재생 화면 → 인터뷰 바로 시작
+    onBackMain() {   // 테스트 재생 화면 → 인터뷰 시작 (전체 화면 안내 먼저)
+        if (!this._startCheck()) return;
         this._clearTestBlob();
-        this.onStart();
+        this.onStartNotice();
     },
 
     onRetest() {     // 테스트 재생 화면 → 테스트 다시하기
@@ -600,23 +771,98 @@ const App = {
     },
 
     /* ── 인터뷰 시작 ────────────────────────────── */
-    async onStart() {
+    _startCheck() {
         if (!document.getElementById('chk-consent').checked) {
             alert('개인정보 수집 · 이용에 동의해주세요.');
-            return;
+            return false;
         }
         if (!document.getElementById('chk-consent-bio').checked) {
             alert('생체정보 수집 · 이용에 동의해주세요.');
-            return;
+            return false;
         }
         if (!this.applicant) {
             alert('이름, 생년월일, 전화번호를 입력해주세요.');
-            return;
+            return false;
         }
         if (!this.qList || this.qList.length === 0) {
             alert('질문 데이터를 불러오는 중입니다. 잠시 후 다시 시도해주세요.');
-            return;
+            return false;
         }
+        return true;
+    },
+
+    /* ── 전체 화면 (2026-12-01) ──────────────────────
+       '인터뷰 시작' → 전체 화면 진행 안내 창 → [확인하고 시작] 을 누르면 그 누름 안에서 전체 화면으로 바꾸고 시작.
+       (브라우저는 사용자가 누른 순간에만 전체 화면을 허락한다.) 인터뷰 중 전체 화면을 나가면 '전체 화면으로 돌아가기' 버튼.
+       지원하지 않는 기기(아이폰 사파리 등)는 안내만 하고 지금 화면으로 진행. 끝나면 전체 화면을 푼다. */
+    _fsSupported() {
+        return !!(document.fullscreenEnabled && document.documentElement.requestFullscreen);
+    },
+    _enterFs() {
+        if (!this._fsSupported() || document.fullscreenElement) return Promise.resolve(!!document.fullscreenElement);
+        return document.documentElement.requestFullscreen({ navigationUI: 'hide' }).then(() => true, () => false);
+    },
+    _exitFs() {
+        this.inInterview = false;
+        this._fsReturnUpdate();
+        if (document.fullscreenElement && document.exitFullscreen) document.exitFullscreen().catch(() => {});
+    },
+    _fsReturnUpdate() {
+        let b = document.getElementById('fs-return');
+        const need = this.inInterview && !this.guard && this._fsSupported() && !document.fullscreenElement;   // 코드 문제 중엔 그 화면 덮개의 버튼
+        if (!need) { if (b) b.hidden = true; return; }
+        if (!b) {
+            b = document.createElement('button');
+            b.id = 'fs-return';
+            b.type = 'button';
+            b.className = 'fs-return';
+            b.textContent = '⛶ 전체 화면으로 돌아가기';
+            b.addEventListener('click', () => this._enterFs());
+            document.body.appendChild(b);
+        }
+        b.hidden = false;
+    },
+
+    onStartNotice() {
+        if (!this._startCheck()) return;
+        const old = document.getElementById('fs-notice');
+        if (old) old.remove();
+        const ok = this._fsSupported();
+        const wrap = document.createElement('div');
+        wrap.id = 'fs-notice';
+        wrap.className = 'fs-notice';
+        wrap.setAttribute('role', 'dialog');
+        wrap.setAttribute('aria-modal', 'true');
+        wrap.innerHTML = `<div class="fs-card">
+  <div class="fs-icon">⛶</div>
+  <h2>전체 화면으로 진행합니다</h2>
+  <ul>
+    <li>[확인하고 시작] 을 누르면 화면이 <strong>전체 화면</strong>으로 바뀌고 인터뷰가 바로 시작됩니다.</li>
+    <li>인터뷰 중에는 다른 창·탭으로 이동하거나 전체 화면을 나가지 마세요. <strong>코드 문제에서는 이동·전체 화면 나감·복사 시도가 기록</strong>되고, 전체 화면이 아니면 코드가 가려집니다.</li>
+    <li>실수로 나갔다면 화면의 '전체 화면으로 돌아가기' 버튼을 누르세요.</li>
+  </ul>
+  ${ok ? '' : '<p class="fs-warn">이 기기·브라우저는 전체 화면을 지원하지 않아 지금 화면 그대로 진행합니다. 가능하면 PC 의 크롬·엣지를 사용해 주세요.</p>'}
+  <div class="fs-btns">
+    <button type="button" class="btn btn-outline" id="fs-cancel">취소</button>
+    <button type="button" class="btn btn-primary" id="fs-ok">확인하고 시작</button>
+  </div>
+</div>`;
+        document.body.appendChild(wrap);
+        const close = () => { document.removeEventListener('keydown', onKey, true); wrap.remove(); };
+        const onKey = (e) => { if (e.key === 'Escape') { e.preventDefault(); close(); } };
+        document.addEventListener('keydown', onKey, true);
+        wrap.querySelector('#fs-cancel').addEventListener('click', close);
+        wrap.querySelector('#fs-ok').addEventListener('click', () => {
+            close();
+            this.inInterview = true;
+            this._enterFs().then(() => this._fsReturnUpdate());   // 누름 안에서 바로 요청
+            this.onStart();
+        });
+        setTimeout(() => { const b = wrap.querySelector('#fs-ok'); if (b) b.focus(); }, 0);
+    },
+
+    async onStart() {
+        if (!this._startCheck()) return;
 
         // 시작 횟수 서버 기록 (미리보기는 기록하지 않음)
         const { name, birthdate, phone, id } = this.applicant;
@@ -643,11 +889,17 @@ const App = {
         const q        = this.qList[n - 1];
         const prevNext = n > 1 ? document.getElementById(`btn-next-q${n}`) : null;
         if (prevNext) prevNext.disabled = true;
+        // 코드 문제: 버튼 누름 안에서 바로 전체 화면 · 기록 시작 (기다린 뒤에는 브라우저가 전체 화면을 막는다)
+        if (q.type === 'code') this._guardStart(n);
 
         try {
             const stream = await this.getStream();
             document.getElementById(`vid-q${n}`).srcObject = stream;
             this.show(`q${n}`);
+            if (q.type === 'code') {
+                this._drawCode(n);
+                if (this.guard) this.guard.armed = true;
+            }
             this.startRec(stream);
 
             if (q.type === 'text') {
@@ -671,7 +923,9 @@ const App = {
             this.speak(q.tts || '')
                 .then(() => this.startTranscription(`sr-q${n}`));
         } catch (err) {
+            if (q.type === 'code') { this._guardStop(); delete this.integrity[n]; }
             if (prevNext) prevNext.disabled = false;
+            if (n === 1) this._exitFs();   // 시작 못 함 → 전체 화면 풂
             this._camErr(err);
         }
     },
@@ -679,6 +933,7 @@ const App = {
     /* ── 질문 n 완료 ────────────────────────────── */
     async onQDone(n) {
         this._stopTicker();
+        if (this.guard && this.guard.n === n) this._guardStop();
         const doneBtn = document.getElementById(`btn-q${n}-done`);
         if (doneBtn) doneBtn.disabled = true;
 
@@ -691,6 +946,7 @@ const App = {
         if (isLast) {
             // 완료 화면 먼저 표시 후 업로드
             this.show('complete');
+            this._exitFs();
             const st      = document.getElementById('up-status-final');
             const exitBtn = document.getElementById('btn-exit');
             st.textContent   = '영상을 업로드 중입니다...';
@@ -756,7 +1012,7 @@ const App = {
 
         $('btn-save').addEventListener('click',      () => this.onSave());
         $('btn-test').addEventListener('click',      () => this.onTest());
-        $('btn-start').addEventListener('click',     () => this.onStart());
+        $('btn-start').addEventListener('click',     () => this.onStartNotice());
 
         const updateStartBtn = () => {
             $('btn-start').disabled = !($('chk-consent').checked && $('chk-consent-bio').checked);
@@ -773,7 +1029,10 @@ const App = {
             $('play-after').style.display = 'flex';
         });
 
+        document.addEventListener('fullscreenchange', () => this._fsReturnUpdate());
+
         $('btn-exit').addEventListener('click', () => {
+            this._exitFs();
             this.applicant      = null;
             this.currentAttempt = null;
             this.transcripts    = {};
